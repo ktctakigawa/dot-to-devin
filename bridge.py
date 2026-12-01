@@ -20,8 +20,10 @@ import os
 import re
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
+from contextlib import nullcontext
 from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from weakref import WeakValueDictionary
 
 from dotenv import load_dotenv
@@ -131,17 +133,35 @@ class SessionMap:
                 self._map = json.loads(THREAD_STATE_FILE.read_text())
             except Exception:
                 pass
+        counts = Counter(entry["session_id"] for entry in self._map.values())
+        for entry in self._map.values():
+            if counts[entry["session_id"]] > 1:
+                entry["ambiguous_session"] = True
 
     def get(self, channel: str, key: str) -> dict | None:
         return self._map.get(f"{channel}:{key}")
 
-    def put(self, channel: str, key: str, session_id: str, workdir: Path) -> None:
-        self._map[f"{channel}:{key}"] = {
-            "session_id": session_id,
-            "workdir": str(workdir),
-        }
-        THREAD_STATE_FILE.write_text(json.dumps(self._map))
-        os.chmod(THREAD_STATE_FILE, 0o600)
+    def put(self, channel: str, key: str, session_id: str, workdir: Path) -> bool:
+        thread = f"{channel}:{key}"
+        if any(
+            entry["session_id"] == session_id
+            and (owner != thread or entry.get("ambiguous_session"))
+            for owner, entry in self._map.items()
+        ):
+            return False
+
+        updated = {**self._map, thread: {"session_id": session_id, "workdir": str(workdir)}}
+        with NamedTemporaryFile(
+            mode="w", dir=THREAD_STATE_FILE.parent, delete=False
+        ) as state:
+            try:
+                json.dump(updated, state)
+                state.close()
+                os.replace(state.name, THREAD_STATE_FILE)
+            finally:
+                Path(state.name).unlink(missing_ok=True)
+        self._map = updated
+        return True
 
 
 thread_sessions = SessionMap()
@@ -263,16 +283,26 @@ async def run_devin(
     async with lock:
         mapped = thread_sessions.get(channel, key)
         if mapped:
-            mapped_workdir = Path(mapped["workdir"])
-            mapped_session_id = mapped["session_id"]
-            if (mapped_workdir, mapped_session_id) != (workdir, session_id):
-                ids = await devin_session_ids(mapped_workdir)
-                if mapped_session_id in ids:
-                    workdir = mapped_workdir
-                    session_id = mapped_session_id
+            workdir = Path(mapped["workdir"])
+            session_id = None
+            if not mapped.get("ambiguous_session"):
+                ids = await devin_session_ids(workdir)
+                if mapped["session_id"] in ids:
+                    session_id = mapped["session_id"]
         await _run_devin(
             client, channel, key, thread_ts, user, task, workdir, session_id, bot_user_id
         )
+
+
+def exported_session_id(path: Path) -> str | None:
+    try:
+        exported = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    session_id = exported.get("session_id") if isinstance(exported, dict) else None
+    if isinstance(session_id, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", session_id):
+        return session_id
+    return None
 
 
 async def _run_devin(
@@ -310,43 +340,57 @@ async def _run_devin(
                 "結果の返信はブリッジ側が行うため、Slack には投稿せず、最終結果を簡潔にレポートしてください。\n\n"
                 f"## 依頼者\n<@{user}>\n\n## スレッド履歴\n{context}\n\n## タスク\n{task}\n"
             )
-        cmd = [DEVIN_BIN]
-        if session_id:
-            cmd += ["-r", session_id]
-        cmd += [
-            "--respect-workspace-trust",
-            "false",
-            "--model",
-            DEVIN_MODEL,
-            "--sandbox",
-            "-p",
-            "--",
-            prompt,
-        ]
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(workdir),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                env=devin_env(),
-            )
-        except Exception as e:
-            await client.chat_postMessage(
-                channel=channel, thread_ts=thread_ts, text=f":x: devin 起動失敗: {e}"
-            )
-            return
+        saved = True
+        with (nullcontext() if session_id else TemporaryDirectory(prefix="dot-to-devin-")) as directory:
+            cmd = [DEVIN_BIN]
+            if session_id:
+                cmd += ["-r", session_id]
+            else:
+                export_path = Path(directory) / "conversation.json"
+                cmd += ["--export", str(export_path)]
+            cmd += [
+                "--respect-workspace-trust",
+                "false",
+                "--model",
+                DEVIN_MODEL,
+                "--sandbox",
+                "-p",
+                "--",
+                prompt,
+            ]
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    cwd=str(workdir),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    env=devin_env(),
+                )
+            except Exception as e:
+                await client.chat_postMessage(
+                    channel=channel, thread_ts=thread_ts, text=f":x: devin 起動失敗: {e}"
+                )
+                return
 
-        try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=RUN_TIMEOUT)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await client.chat_postMessage(
-                channel=channel,
-                thread_ts=thread_ts,
-                text=f":x: タイムアウト ({RUN_TIMEOUT}s) で中止しました",
-            )
-            return
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=RUN_TIMEOUT)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await client.chat_postMessage(
+                    channel=channel,
+                    thread_ts=thread_ts,
+                    text=f":x: タイムアウト ({RUN_TIMEOUT}s) で中止しました",
+                )
+                return
+
+            if not session_id:
+                new_session_id = exported_session_id(export_path)
+                try:
+                    saved = new_session_id is not None and thread_sessions.put(
+                        channel, key, new_session_id, workdir
+                    )
+                except OSError:
+                    saved = False
 
         output = out.decode(errors="replace").strip()
         header = "" if proc.returncode == 0 else f":warning: exit code {proc.returncode}\n"
@@ -359,12 +403,9 @@ async def _run_devin(
                 title="devin output (full)",
             )
             output = "...(truncated, full log attached)...\n" + output[-POST_TAIL:]
+        if not saved:
+            header += ":warning: この実行の Devin セッションを保存できませんでした。\n"
         await post(client, channel, thread_ts, header + output)
-
-        ids = await devin_session_ids(workdir)
-        if ids:
-            latest = max(ids, key=lambda s: ids[s])
-            thread_sessions.put(channel, key, latest, workdir)
 
 
 @app.event("app_mention")
@@ -388,13 +429,8 @@ async def on_mention(event, client, context=None):
     key = thread_ts
     mapped = thread_sessions.get(channel, key)
 
-    session_id = None
     if mapped:
-        # Replies inside a task thread resume that thread's session and workdir.
         workdir = Path(mapped["workdir"])
-        ids = await devin_session_ids(workdir)
-        if mapped["session_id"] in ids:
-            session_id = mapped["session_id"]
     else:
         workdir = resolve_workdir(repo)
         if workdir is None:
@@ -426,7 +462,7 @@ async def on_mention(event, client, context=None):
             user,
             task,
             workdir,
-            session_id,
+            None,
             lock,
             bot_user_id,
         )
