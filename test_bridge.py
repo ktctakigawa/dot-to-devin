@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import json
 import os
 import tempfile
 import unittest
@@ -149,6 +150,11 @@ class FakeProc:
         if self.index == 0 and self.cwd == self.runner.blocked_workdir:
             self.runner.blocked_started.set()
             await wait_event(self.runner.release_blocked)
+        args, _ = self.runner.calls[self.index]
+        ids = self.runner.sessions_by_workdir.get(Path(self.cwd), {})
+        if "--export" in args and len(ids) == 1:
+            export_path = Path(args[args.index("--export") + 1])
+            export_path.write_text(json.dumps({"session_id": next(iter(ids))}))
         return (b"done", b"")
 
 
@@ -277,7 +283,8 @@ class DMSessionTests(unittest.IsolatedAsyncioTestCase):
             bot_user_id,
         ):
             runs.append((key, workdir, session_id, lock is not None, bot_user_id))
-            bridge.thread_sessions.put(channel, key, session_id or "sess-1", workdir)
+            if bridge.thread_sessions.get(channel, key) is None:
+                bridge.thread_sessions.put(channel, key, f"sess-{key}", workdir)
 
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -287,8 +294,6 @@ class DMSessionTests(unittest.IsolatedAsyncioTestCase):
                 bridge, "THREAD_STATE_FILE", home / "sessions.json"
             ), mock.patch.object(
                 bridge, "thread_sessions", bridge.SessionMap()
-            ), mock.patch.object(
-                bridge, "devin_session_ids", new=mock.AsyncMock(return_value={"sess-1": 1})
             ), mock.patch.object(
                 bridge, "run_devin", new=fake_run
             ), mock.patch.object(bridge.asyncio, "create_task", side_effect=pending.append):
@@ -306,8 +311,8 @@ class DMSessionTests(unittest.IsolatedAsyncioTestCase):
 
             with self.subTest("top-level DM is keyed by its timestamp"):
                 self.assertEqual(runs[0], ("100.0", home / "app", None, True, "BOT"))
-            with self.subTest("DM thread reply resumes its root session and repo"):
-                self.assertEqual(runs[1], ("100.0", home / "app", "sess-1", True, "BOT"))
+            with self.subTest("DM thread reply uses its root workdir and leaves resume to the runner"):
+                self.assertEqual(runs[1], ("100.0", home / "app", None, True, "BOT"))
             with self.subTest("new top-level DM uses its own repo and session"):
                 self.assertEqual(runs[2], ("200.0", home / "other", None, True, "BOT"))
 
@@ -336,6 +341,118 @@ class DMSessionTests(unittest.IsolatedAsyncioTestCase):
                 runner.tasks.clear()
                 gc.collect()
                 self.assertNotIn(("D123", "100.0"), locks)
+
+    async def test_three_threads_in_one_workdir_resume_their_own_sessions(self):
+        client = FakeSlackClient()
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            app = home / "app"
+            app.mkdir()
+            new_ids = ("sess-first", "sess-second", "sess-third")
+            runner = FakeDevin({app: dict(zip(new_ids, (1, 2, 3)))})
+            releases = [asyncio.Event() for _ in new_ids]
+            started = [asyncio.Event() for _ in new_ids]
+            export_paths = []
+
+            async def fake_exec(*args, **kwargs):
+                index = len(runner.calls)
+                proc = await runner.exec(*args, **kwargs)
+                if index >= len(new_ids):
+                    return proc
+
+                async def communicate():
+                    started[index].set()
+                    await wait_event(releases[index])
+                    if "--export" in args:
+                        path = Path(args[args.index("--export") + 1])
+                        export_paths.append(path)
+                        path.write_text(json.dumps({"session_id": new_ids[index]}))
+                    return b"done", b""
+
+                proc.communicate = communicate
+                return proc
+
+            with fake_bridge(home, runner, concurrency=3) as (sessions, _), mock.patch(
+                "asyncio.create_subprocess_exec", new=fake_exec
+            ):
+                for index in range(len(new_ids)):
+                    await send_dm(client, "D123", f"100.{index}", "repo:app start")
+                    await wait_event(started[index])
+                for index in (2, 0, 1):
+                    releases[index].set()
+                    await wait_tasks([runner.tasks[index]])
+                for index, session_id in enumerate(new_ids):
+                    self.assertEqual(
+                        sessions.get("D123", f"100.{index}")["session_id"], session_id
+                    )
+                    await send_dm(client, "D123", f"101.{index}", "continue", f"100.{index}")
+                await wait_tasks(runner.tasks)
+
+                self.assertEqual(
+                    [args[1:3] for args, _ in runner.calls[3:]],
+                    [("-r", session_id) for session_id in new_ids],
+                )
+                self.assertEqual(len(set(export_paths)), 3)
+                self.assertTrue(all(not path.exists() for path in export_paths))
+
+    async def test_legacy_duplicates_stay_quarantined_after_one_thread_restarts(self):
+        client = FakeSlackClient()
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            app = home / "app"
+            app.mkdir()
+            shared = {"session_id": "sess-legacy", "workdir": str(app)}
+            state = home / "sessions.json"
+            state.write_text(json.dumps({"D123:100.0": shared, "D123:200.0": shared}))
+
+            first = FakeDevin({app: {"sess-first": 1}})
+            with fake_bridge(home, first) as (sessions, _):
+                await send_dm(client, "D123", "101.0", "continue", "100.0")
+                await wait_tasks(first.tasks)
+                self.assertEqual(sessions.get("D123", "100.0")["session_id"], "sess-first")
+                self.assertNotIn("-r", first.calls[0][0])
+
+            second = FakeDevin({app: {"sess-legacy": 1}})
+            with fake_bridge(home, second) as (sessions, _):
+                await send_dm(client, "D123", "201.0", "continue", "200.0")
+                await wait_tasks(second.tasks)
+                self.assertNotIn("-r", second.calls[0][0])
+                self.assertEqual(second.calls[0][1]["cwd"], str(app))
+                self.assertEqual(sessions.get("D123", "200.0"), {**shared, "ambiguous_session": True})
+                self.assertIn("保存できませんでした", client.posts[-1]["text"])
+
+    async def test_missing_or_malformed_export_does_not_bind_other_sessions(self):
+        for exported in (None, "{broken", '{"session_id": ["sess-other"]}', '{"session_id": "-r"}'):
+            with self.subTest(exported=exported), tempfile.TemporaryDirectory() as directory:
+                client = FakeSlackClient()
+                home = Path(directory)
+                app = home / "app"
+                app.mkdir()
+                runner = FakeDevin({app: {"sess-other": 1}})
+                export_paths = []
+
+                async def fake_exec(*args, **kwargs):
+                    proc = await runner.exec(*args, **kwargs)
+                    path = Path(args[args.index("--export") + 1])
+                    export_paths.append(path)
+                    if exported is not None:
+                        path.write_text(exported)
+
+                    async def communicate():
+                        return b"done", b""
+
+                    proc.communicate = communicate
+                    return proc
+
+                with fake_bridge(home, runner) as (sessions, _), mock.patch(
+                    "asyncio.create_subprocess_exec", new=fake_exec
+                ):
+                    await send_dm(client, "D123", "100.0", "repo:app start")
+                    await wait_tasks(runner.tasks)
+                    self.assertIsNone(sessions.get("D123", "100.0"))
+                    self.assertIn("保存できませんでした", client.posts[-1]["text"])
+                    self.assertIn("done", client.posts[-1]["text"])
+                self.assertFalse(export_paths[0].exists())
 
     async def test_unavailable_mapped_session_keeps_its_workdir(self):
         client = FakeSlackClient()
